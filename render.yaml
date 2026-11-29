@@ -5,6 +5,8 @@ services:
     name: maydayos
     runtime: node
     plan: free
+    # Close to India for low-latency phone sensor streaming over Socket.IO.
+    region: singapore
     buildCommand: npm ci --omit=dev
     startCommand: node server.js
     healthCheckPath: /api/health
