@@ -15,20 +15,18 @@ const AIS_BBOX = parseAisBoundingBox(process.env.AISSTREAM_BBOX);
 const OPEN_SKY_TOKEN_URL =
   "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token";
 const OPEN_SKY_STATES_URL = "https://opensky-network.org/api/states/all";
-const ADSB_FI_BASE_URL = "https://opendata.adsb.fi/api/v2/lat";
+// Keyless community ADS-B feeds (readsb JSON), tried in order. Each caps the radius at 250 NM.
+const ADSB_FEEDS = [
+  { name: "adsb.fi", url: (lat, lon, nm) => `https://opendata.adsb.fi/api/v2/lat/${lat}/lon/${lon}/dist/${nm}` },
+  { name: "adsb.lol", url: (lat, lon, nm) => `https://api.adsb.lol/v2/point/${lat}/${lon}/${nm}` },
+  { name: "airplanes.live", url: (lat, lon, nm) => `https://api.airplanes.live/v2/point/${lat}/${lon}/${nm}` }
+];
 const AIRPORTS_CSV_URL = "https://davidmegginson.github.io/ourairports-data/airports.csv";
 const TERRAIN_ALERT_AUDIO = process.env.TERRAIN_ALERT_AUDIO || path.join(publicDir, "terrain-alert.mp3");
 const SOS_COOLDOWN_MS = Number(process.env.SOS_COOLDOWN_MS || 20_000);
 const FLIGHT_FETCH_TIMEOUT_MS = 10_000;
-const ADSB_FI_REGIONS = [
-  [35, 139, 250],
-  [22, 78, 450],
-  [39, -98, 650],
-  [50, 8, 450],
-  [1, 104, 350],
-  [-33, 151, 350],
-  [-15, -146, 350]
-];
+// OpenSky drops many cloud-host IPs, so after a failure skip it for a while instead of waiting on every request.
+const OPENSKY_BACKOFF_MS = 5 * 60 * 1000;
 
 let tokenCache = { token: "", expiresAt: 0 };
 let aircraftCache = { time: 0, aircraft: [] };
@@ -427,7 +425,7 @@ async function getFlights(url) {
     };
   }
   try {
-    if (Date.now() < openSkyBackoffUntil) throw new Error("OpenSky backoff after rate limit");
+    if (Date.now() < openSkyBackoffUntil) throw new Error("skipped after a recent failure");
     const token = await getOpenSkyToken();
     const qs = new URLSearchParams(bounds);
     const response = await fetch(`${OPEN_SKY_STATES_URL}?${qs}`, {
@@ -446,14 +444,17 @@ async function getFlights(url) {
     aircraftCache = { time: Date.now(), aircraft: boundedAircraft };
     return { source: "opensky", time: data.time || Math.floor(Date.now() / 1000), aircraft: boundedAircraft };
   } catch (error) {
-    if (String(error.message).includes("429")) openSkyBackoffUntil = Date.now() + 5 * 60 * 1000;
+    if (/429|abort|timeout|fetch failed/i.test(`${error.name} ${error.message}`)) {
+      openSkyBackoffUntil = Date.now() + OPENSKY_BACKOFF_MS;
+    }
     let fallbackError = "";
     try {
-      const aircraft = filterAircraftByBounds(await getAdsbFiFlights(), bounds);
+      const live = await getCommunityAdsbFlights(bounds);
+      const aircraft = filterAircraftByBounds(ensureFrenchPolynesiaAircraft(live.aircraft), bounds);
       if (aircraft.length) {
         aircraftCache = { time: Date.now(), aircraft };
         return {
-          source: "adsb.fi-live",
+          source: `${live.feed}-live`,
           warning: `OpenSky unavailable: ${describeFetchError(error)}`,
           time: Math.floor(Date.now() / 1000),
           aircraft
@@ -491,31 +492,40 @@ function parseFlightBounds(params) {
   return bounds;
 }
 
-async function getAdsbFiFlights() {
-  const regions = await Promise.allSettled(ADSB_FI_REGIONS.map(async ([lat, lon, dist]) => {
-    // adsb.fi rejects radii above 250 NM with HTTP 400.
-    const response = await fetch(`${ADSB_FI_BASE_URL}/${lat}/lon/${lon}/dist/${Math.min(dist, 250)}`, {
-      headers: { "User-Agent": "MaydayOS hackathon demo" },
-      signal: AbortSignal.timeout(FLIGHT_FETCH_TIMEOUT_MS)
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
-  }));
-  const failures = regions.filter((result) => result.status === "rejected").map((result) => describeFetchError(result.reason));
-  if (failures.length === regions.length) throw new Error(`adsb.fi: ${[...new Set(failures)].join(", ")}`);
-  const seen = new Set();
-  const aircraft = [];
-  for (const result of regions) {
-    if (result.status !== "fulfilled") continue;
-    for (const plane of result.value.aircraft || []) {
-      const mapped = mapAdsbFiState(plane);
-      if (!mapped || seen.has(mapped.id)) continue;
-      seen.add(mapped.id);
-      aircraft.push(mapped);
-      if (aircraft.length >= 899) break;
+// One request for the viewport (these feeds rate-limit per IP, and cloud hosts share IPs),
+// falling through to the next feed if one is rate-limited or down.
+async function getCommunityAdsbFlights(bounds) {
+  const { lat, lon, nm } = boundsQueryCircle(bounds);
+  const errors = [];
+  for (const feed of ADSB_FEEDS) {
+    try {
+      const response = await fetch(feed.url(lat, lon, nm), {
+        headers: { "User-Agent": "MaydayOS hackathon demo" },
+        signal: AbortSignal.timeout(FLIGHT_FETCH_TIMEOUT_MS)
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json();
+      const aircraft = (data.aircraft || data.ac || [])
+        .map((plane) => mapAdsbFiState(plane, feed.name))
+        .filter(Boolean)
+        .slice(0, 899);
+      return { feed: feed.name, aircraft };
+    } catch (error) {
+      errors.push(`${feed.name} ${describeFetchError(error)}`);
     }
   }
-  return ensureFrenchPolynesiaAircraft(aircraft);
+  throw new Error(errors.join(", "));
+}
+
+function boundsQueryCircle(bounds) {
+  const lat = (bounds.lamin + bounds.lamax) / 2;
+  const lonSpan = bounds.lomin <= bounds.lomax ? bounds.lomax - bounds.lomin : bounds.lomax + 360 - bounds.lomin;
+  const lon = wrapLon(bounds.lomin + lonSpan / 2);
+  // Centre-to-corner distance in NM (1 NM = 1 arc-minute of latitude), capped at the feeds' 250 NM limit.
+  const dLat = (bounds.lamax - lat) * 60;
+  const dLon = (lonSpan / 2) * 60 * Math.cos((lat * Math.PI) / 180);
+  const nm = Math.round(Math.min(250, Math.max(25, Math.hypot(dLat, dLon))));
+  return { lat: lat.toFixed(3), lon: lon.toFixed(3), nm };
 }
 
 function describeFetchError(error) {
@@ -535,7 +545,8 @@ async function getOpenSkyToken() {
   const response = await fetch(OPEN_SKY_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body
+    body,
+    signal: AbortSignal.timeout(FLIGHT_FETCH_TIMEOUT_MS)
   });
   if (!response.ok) throw new Error(`OpenSky auth ${response.status}`);
   const data = await response.json();
@@ -565,7 +576,7 @@ function mapOpenSkyState(state) {
   };
 }
 
-function mapAdsbFiState(plane) {
+function mapAdsbFiState(plane, feedName = "adsb.fi") {
   if (!Number.isFinite(plane.lat) || !Number.isFinite(plane.lon)) return null;
   return {
     id: plane.hex || plane.flight?.trim() || `adsb-${plane.lat}-${plane.lon}`,
@@ -581,7 +592,7 @@ function mapAdsbFiState(plane) {
     heading: Math.round(Number(plane.track || plane.mag_heading || plane.true_heading || 0)),
     verticalRate: Math.round(Number(plane.baro_rate || plane.geom_rate || 0)),
     squawk: plane.squawk,
-    source: "adsb.fi live ADS-B"
+    source: `${feedName} live ADS-B`
   };
 }
 
