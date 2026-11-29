@@ -98,17 +98,33 @@ Edit `.env` with your API keys:
 Start the application:
 
 ```bash
-# Local development mode
-npm run local
-
-# Or full server deployment
+# Start the server
 npm start
+
+# Or start it and expose it publicly through a temporary serveo.net SSH tunnel
+npm run tunnel
 ```
 
 Open your browser at:
 ```
 http://localhost:3000
 ```
+
+### 4. Deploying to Render
+
+The repo includes a `render.yaml` Blueprint (one Node web service; Socket.IO runs on the same port, so a host with WebSocket support is required — serverless hosts like Vercel/Netlify won't work).
+
+1. Push this repo to GitHub.
+2. In Render: **New → Blueprint**, select the repo, and fill in the secret env vars it asks for.
+3. Open `https://<service>.onrender.com`.
+
+**Phone controller:** start a flight simulation, click **Open Gyro**, and scan the QR code with your phone. Each dashboard gets its own pairing session, so only the phone that scanned it can drive it. Tap **Start sensors** on the phone, then:
+- bank past 45°, pitch past 25° up / 20° down, or shake the phone → warning, Agentic AI envelope protection levels the aircraft and hands control back once it's stable;
+- jolt the phone (above 2.5 g or near free fall) → critical, AI stabilizes and diverts to the best reachable airport or vessel.
+
+Phones only share motion sensors over HTTPS, so pair against the deployed site (or set `PUBLIC_URL` to an HTTPS tunnel when running locally).
+
+The terrain alert sound is served from `public/terrain-alert.mp3` (override with `TERRAIN_ALERT_AUDIO`). The USB ultrasonic sensor only works when the server runs on a machine the ESP32 is plugged into.
 
 ---
 

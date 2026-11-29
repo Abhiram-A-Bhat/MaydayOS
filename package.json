@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "npm run server",
-    "server": "concurrently \"node server.js\" \"ssh -o StrictHostKeyChecking=no -R 80:localhost:3000 serveo.net\"",
+    "start": "node server.js",
+    "tunnel": "concurrently \"node server.js\" \"ssh -o StrictHostKeyChecking=no -R 80:localhost:3000 serveo.net\"",
     "local": "node server.js"
   },
   "engines": {

@@ -62,6 +62,18 @@ const state = {
     lastPromptAt: 0,
     shakeScore: 0,
     mode: "standby",
+    aiAuto: false,
+    alert: null,
+    lastAccel: null,
+    envelopeSince: 0,
+    recoveredSince: 0,
+    lastDivertAt: 0,
+    pairing: {
+      session: "",
+      publicUrl: "",
+      remotes: 0,
+      qrState: "idle"
+    },
     ultrasonic: {
       enabled: false,
       triggered: false,
@@ -200,6 +212,7 @@ async function init() {
   const config = await fetch("/api/config").then((r) => r.json()).catch(() => ({}));
   cesiumToken = config.cesiumIonToken || "";
   googleMapsKey = config.googleMapsApiKey || "";
+  state.hardwareSim.pairing.publicUrl = config.publicUrl || "";
   if (googleMapsKey) {
     await initGoogleMaps().catch((error) => {
       console.warn("Google Maps failed, falling back to Leaflet/Cesium", error);
@@ -217,9 +230,32 @@ async function init() {
   initSocket();
 }
 
+let maydaySocket = null;
+const QR_LIBRARY_URL = "https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js";
+// Flight-envelope limits used to judge the phone's attitude and accelerometer readings.
+const GYRO_LIMITS = {
+  bankDeg: 45,
+  pitchUpDeg: 25,
+  pitchDownDeg: -20,
+  sustainMs: 600,
+  gHigh: 2.5,
+  gLow: 0.3,
+  recoverMs: 2500,
+  alertRepeatMs: 8000,
+  divertCooldownMs: 30000
+};
+
 function initSocket() {
   const socket = io();
-  
+  maydaySocket = socket;
+  const pairing = state.hardwareSim.pairing;
+  pairing.session = getPairingSession();
+  socket.on("connect", () => {
+    socket.emit("join-session", { session: pairing.session, role: "dashboard" });
+  });
+  socket.on("peer-status", handlePeerStatus);
+  socket.on("update-accel", handleAccelUpdate);
+
   const dashboardModelContainer = document.getElementById("dashboard-model3d");
   if (dashboardModelContainer && window.init3DAircraft) {
       window.airplaneDashboard = window.init3DAircraft(dashboardModelContainer);
@@ -237,9 +273,10 @@ function initSocket() {
       if (!attitudeTile) {
         attitudeTile = document.createElement("div");
         attitudeTile.id = "imu-tile";
-        attitudeTile.className = "health-card";
         healthGrid.appendChild(attitudeTile);
       }
+      const alert = state.hardwareSim.alert;
+      attitudeTile.className = `health-card${alert && alert.level !== "normal" ? " warning" : ""}`;
       attitudeTile.innerHTML = `<b>Attitude (phone gyro)</b><span>P: ${displayImu.pitch}&deg; | R: ${displayImu.roll}&deg; | Y: ${displayImu.yaw}&deg;${state.hardwareSim.aiControl ? " | AI stabilized" : ""}</span>`;
     }
 
@@ -266,18 +303,280 @@ function handleGyroHardwareUpdate(rawData) {
     const deltaYaw = Math.abs(shortAngleDelta(imu.yaw, hardware.lastImu.yaw));
     const rate = (deltaPitch + deltaRoll + deltaYaw) / dt;
     hardware.shakeScore = hardware.shakeScore * 0.72 + rate * 0.28;
-    const violentAttitude = Math.max(deltaPitch, deltaRoll) > 18 || deltaYaw > 28 || hardware.shakeScore > 170;
-    if (violentAttitude && !hardware.aiControl) {
+    // A large jump only counts as turbulence between back-to-back samples, not after a pause in the stream.
+    const suddenJump = dt < 0.25 && (Math.max(deltaPitch, deltaRoll) > 18 || deltaYaw > 28);
+    const violentAttitude = suddenJump || hardware.shakeScore > 170;
+    if (violentAttitude) {
       hardware.lastShakeAt = now;
-      hardware.mode = "turbulence detected";
-      promptGyroAiTakeover(now, imu, Math.round(hardware.shakeScore));
+      raiseGyroAlert("warning", "Severe turbulence", `Rapid attitude changes detected (shake score ${Math.round(hardware.shakeScore)}).`);
     }
   }
+  if (hardware.enabled) checkAttitudeEnvelope(imu, now);
 
   hardware.lastImu = { ...imu, at: now };
   const displayImu = hardware.aiControl ? stabilizeImu(imu) : imu;
+  if (hardware.aiControl && hardware.aiAuto) checkAttitudeRecovery(imu, now);
   renderHardwareSimStatus(displayImu);
+  renderPairReadout();
   return displayImu;
+}
+
+function checkAttitudeEnvelope(imu, now) {
+  const hardware = state.hardwareSim;
+  const exceedance = describeEnvelopeExceedance(imu);
+  if (!exceedance) {
+    hardware.envelopeSince = 0;
+    return;
+  }
+  if (!hardware.envelopeSince) hardware.envelopeSince = now;
+  if (now - hardware.envelopeSince >= GYRO_LIMITS.sustainMs) {
+    raiseGyroAlert("warning", exceedance.title, exceedance.detail);
+  }
+}
+
+function describeEnvelopeExceedance(imu) {
+  if (Math.abs(imu.roll) > GYRO_LIMITS.bankDeg) {
+    return { title: "Excessive bank angle", detail: `Bank ${Math.round(Math.abs(imu.roll))}° ${imu.roll > 0 ? "right" : "left"} exceeds the ${GYRO_LIMITS.bankDeg}° limit.` };
+  }
+  if (imu.pitch > GYRO_LIMITS.pitchUpDeg) {
+    return { title: "High pitch: stall risk", detail: `Nose up ${Math.round(imu.pitch)}° exceeds the ${GYRO_LIMITS.pitchUpDeg}° limit.` };
+  }
+  if (imu.pitch < GYRO_LIMITS.pitchDownDeg) {
+    return { title: "Nose-down upset: overspeed risk", detail: `Nose down ${Math.round(-imu.pitch)}° exceeds the ${-GYRO_LIMITS.pitchDownDeg}° limit.` };
+  }
+  return null;
+}
+
+function handleAccelUpdate(data) {
+  const hardware = state.hardwareSim;
+  let g = Number(data?.g);
+  if (!Number.isFinite(g)) {
+    // Legacy remotes send raw m/s² axes only.
+    const [x, y, z] = ["x", "y", "z"].map((axis) => Number(data?.[axis]) || 0);
+    if (!x && !y && !z) return;
+    g = Math.hypot(x, y, z) / 9.81;
+  }
+  const gMax = Number.isFinite(Number(data?.gMax)) ? Number(data.gMax) : g;
+  const gMin = Number.isFinite(Number(data?.gMin)) ? Number(data.gMin) : g;
+  hardware.lastAccel = { g, gMax, gMin, at: performance.now() };
+  renderPairReadout();
+  if (!hardware.enabled) return;
+  if (gMax >= GYRO_LIMITS.gHigh) {
+    raiseGyroAlert("critical", "Structural g-load spike", `${gMax.toFixed(1)} g measured, above the ${GYRO_LIMITS.gHigh} g limit.`);
+  } else if (gMin <= GYRO_LIMITS.gLow) {
+    raiseGyroAlert("critical", "Sudden altitude loss", `${gMin.toFixed(2)} g measured (near free fall).`);
+  }
+}
+
+function raiseGyroAlert(level, title, detail) {
+  const hardware = state.hardwareSim;
+  const now = performance.now();
+  const current = hardware.alert;
+  const recent = current && current.level !== "normal" && now - current.at < GYRO_LIMITS.alertRepeatMs;
+  if (recent && (current.title === title || (current.level === "critical" && level === "warning"))) return;
+  if (recent && hardware.aiControl && level === "warning" && now - current.at < 4000) return;
+
+  const actions = [];
+  if (!hardware.aiControl) {
+    activateGyroAiControl({ auto: true, silent: true });
+    actions.push("Agentic AI envelope protection engaged: rolling wings level and easing pitch back to 0°.");
+  } else {
+    actions.push("AI stabilization holding wings level.");
+  }
+  hardware.mode = level === "critical" ? "critical: ai recovery" : "adverse attitude: ai recovery";
+  hardware.recoveredSince = 0;
+  if (level === "critical") actions.push(runCriticalGyroResponse());
+
+  hardware.alert = { level, title, detail, action: actions.join(" "), at: now };
+  state.log = [
+    [`${level === "critical" ? "CRITICAL" : "Warning"}: ${title}`, `${detail} ${hardware.alert.action}`],
+    ...state.log.slice(0, 5)
+  ];
+  renderLog();
+  renderGyroAlert();
+  renderHardwareSimStatus();
+  sendSimStatus();
+}
+
+function runCriticalGyroResponse() {
+  const hardware = state.hardwareSim;
+  const now = performance.now();
+  if (!state.flightSim.active) {
+    return "Start a flight simulation to let the AI plan a precautionary diversion.";
+  }
+  if (hardware.lastDivertAt && now - hardware.lastDivertAt < GYRO_LIMITS.divertCooldownMs) {
+    return "Precautionary diversion already in progress.";
+  }
+  hardware.lastDivertAt = now;
+  triggerMechanicalFailureScenario();
+  const mode = state.flightSim.routeMode || "";
+  if (mode === "mechanical-divert-airport" && state.airportChoice) {
+    return `Structural damage assumed: AI is diverting to ${state.airportChoice.code} ${state.airportChoice.name}.`;
+  }
+  if (mode === "mechanical-divert-ship" && state.shipChoice) {
+    return `Structural damage assumed: AI is routing to ${state.shipChoice.name} for a ditching rendezvous.`;
+  }
+  return "Structural damage assumed: AI is computing reachable diversion options.";
+}
+
+function checkAttitudeRecovery(imu, now) {
+  const hardware = state.hardwareSim;
+  const accel = hardware.lastAccel;
+  const calmAccel = !accel || now - accel.at > 1500 || (accel.gMax < 1.6 && accel.gMin > 0.6);
+  const stable = Math.abs(imu.roll) < 20 && Math.abs(imu.pitch) < 12 && hardware.shakeScore < 120 && calmAccel;
+  if (!stable) {
+    hardware.recoveredSince = 0;
+    return;
+  }
+  if (!hardware.recoveredSince) hardware.recoveredSince = now;
+  if (now - hardware.recoveredSince < GYRO_LIMITS.recoverMs) return;
+
+  hardware.aiControl = false;
+  hardware.aiAuto = false;
+  hardware.smoothedImu = null;
+  hardware.recoveredSince = 0;
+  hardware.mode = "monitoring phone sensors";
+  hardware.alert = {
+    level: "normal",
+    title: "Attitude recovered",
+    detail: "Aircraft stable inside the flight envelope. Control returned to the pilot.",
+    action: "",
+    at: now
+  };
+  state.log = [["Attitude recovered", hardware.alert.detail], ...state.log.slice(0, 5)];
+  renderLog();
+  renderGyroAlert();
+  sendSimStatus();
+}
+
+function sendSimStatus() {
+  if (!maydaySocket) return;
+  const hardware = state.hardwareSim;
+  const alert = hardware.alert;
+  maydaySocket.emit("sim-status", {
+    level: alert?.level || "normal",
+    title: alert?.title || (hardware.enabled ? "Monitoring" : "Monitoring paused"),
+    detail: alert
+      ? `${alert.detail} ${alert.action || ""}`.trim()
+      : hardware.enabled
+        ? "The dashboard is watching your phone's attitude and g-load."
+        : "Turn on Hardware Simulation on the dashboard to resume monitoring.",
+    aiControl: hardware.aiControl
+  });
+}
+
+function handlePeerStatus(status) {
+  const hardware = state.hardwareSim;
+  const pairing = hardware.pairing;
+  const remotes = Number(status?.remotes) || 0;
+  const joined = remotes > pairing.remotes;
+  pairing.remotes = remotes;
+  if (joined) {
+    if (!hardware.enabled) {
+      hardware.enabled = true;
+      hardware.mode = "monitoring phone sensors";
+    }
+    state.log = [["Phone paired", "Remote gyro and accelerometer linked. Bank, pitch, turbulence and g-load monitoring is armed."], ...state.log.slice(0, 5)];
+    renderLog();
+    sendSimStatus();
+  }
+  renderPairingPanel();
+  renderHardwareSimStatus();
+}
+
+function getPairingSession() {
+  try {
+    const saved = sessionStorage.getItem("maydayPairSession");
+    if (saved && /^[a-z0-9]{6,32}$/i.test(saved)) return saved;
+  } catch {
+    // Storage unavailable: fall through to a fresh id.
+  }
+  const id = [...crypto.getRandomValues(new Uint8Array(9))].map((byte) => (byte % 36).toString(36)).join("");
+  try {
+    sessionStorage.setItem("maydayPairSession", id);
+  } catch {
+    // Pairing still works for this page load.
+  }
+  return id;
+}
+
+function pairingUrl() {
+  const pairing = state.hardwareSim.pairing;
+  const base = (pairing.publicUrl || location.origin).replace(/\/+$/, "");
+  return `${base}/remote.html?session=${encodeURIComponent(pairing.session)}`;
+}
+
+async function renderPairingPanel() {
+  const pairing = state.hardwareSim.pairing;
+  const statusEl = document.getElementById("pairStatus");
+  if (statusEl) {
+    statusEl.textContent = pairing.remotes
+      ? `Phone connected${pairing.remotes > 1 ? ` (${pairing.remotes})` : ""}`
+      : "Waiting for phone";
+    statusEl.classList.toggle("connected", pairing.remotes > 0);
+  }
+  if (!pairing.session || pairing.qrState !== "idle") return;
+  pairing.qrState = "loading";
+  const url = pairingUrl();
+  const link = document.getElementById("pairLink");
+  if (link) {
+    link.href = url;
+    link.textContent = url;
+  }
+  const warning = document.getElementById("pairWarning");
+  const host = new URL(url).hostname;
+  if (warning) {
+    const localOnly = ["localhost", "127.0.0.1", "[::1]"].includes(host);
+    const insecure = new URL(url).protocol !== "https:";
+    warning.hidden = !(localOnly || insecure);
+    warning.textContent = localOnly
+      ? "Your phone can't open localhost. Open the deployed HTTPS site on this computer, or set PUBLIC_URL to a tunnel URL."
+      : "Phones only share motion sensors over HTTPS. Use the deployed HTTPS site.";
+  }
+  const qrEl = document.getElementById("pairQr");
+  if (!qrEl) return;
+  try {
+    if (!window.QRCode) await loadScript(QR_LIBRARY_URL);
+    qrEl.innerHTML = "";
+    new window.QRCode(qrEl, {
+      text: url,
+      width: 180,
+      height: 180,
+      colorDark: "#071114",
+      colorLight: "#ffffff",
+      correctLevel: window.QRCode.CorrectLevel.M
+    });
+    pairing.qrState = "done";
+  } catch (error) {
+    console.warn("QR code library failed to load", error);
+    qrEl.textContent = "QR unavailable. Open the link below on your phone.";
+    pairing.qrState = "idle";
+  }
+}
+
+function renderPairReadout() {
+  const hardware = state.hardwareSim;
+  const imu = hardware.lastImu;
+  const accel = hardware.lastAccel;
+  const set = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  set("pairPitch", imu ? `${Math.round(imu.pitch)}°` : "--");
+  set("pairRoll", imu ? `${Math.round(imu.roll)}°` : "--");
+  set("pairG", accel ? `${accel.g.toFixed(2)} g` : "--");
+}
+
+function renderGyroAlert() {
+  const el = document.getElementById("gyroAlert");
+  const alert = state.hardwareSim.alert;
+  if (!el) return;
+  el.hidden = !alert;
+  if (!alert) return;
+  el.className = `gyro-alert ${alert.level}`;
+  const title = document.createElement("strong");
+  title.textContent = alert.title;
+  el.replaceChildren(title, document.createTextNode(`${alert.detail} ${alert.action || ""}`.trim()));
 }
 
 function normalizeImu(data) {
@@ -317,53 +616,49 @@ function stabilizeImu(imu) {
   };
 }
 
-function promptGyroAiTakeover(now, imu, shakeScore) {
-  const hardware = state.hardwareSim;
-  if (hardware.prompted || now - hardware.lastPromptAt < 4500) return;
-  hardware.prompted = true;
-  hardware.lastPromptAt = now;
-  renderHardwareSimStatus(imu);
-  setTimeout(() => {
-    const accepted = window.confirm(`Rapid gyro turbulence detected.\nPitch ${Math.round(imu.pitch)}°, roll ${Math.round(imu.roll)}°, yaw ${Math.round(imu.yaw)}°.\nShake score: ${shakeScore}.\n\nSwitch to Agentic AI stabilization?`);
-    if (accepted) {
-      activateGyroAiControl();
-    } else {
-      hardware.prompted = false;
-      hardware.mode = "manual gyro control";
-      renderHardwareSimStatus();
-    }
-  }, 0);
-}
-
 function toggleHardwareSimulation() {
   const hardware = state.hardwareSim;
   hardware.enabled = !hardware.enabled;
   hardware.aiControl = false;
+  hardware.aiAuto = false;
   hardware.prompted = false;
   hardware.smoothedImu = null;
   hardware.shakeScore = 0;
+  hardware.envelopeSince = 0;
+  hardware.alert = null;
   hardware.mode = hardware.enabled ? "monitoring gyro turbulence" : "standby";
   renderHardwareSimStatus();
+  renderGyroAlert();
+  sendSimStatus();
 }
 
-function activateGyroAiControl() {
+function activateGyroAiControl({ auto = false, silent = false } = {}) {
   const hardware = state.hardwareSim;
   hardware.enabled = true;
   hardware.aiControl = true;
+  hardware.aiAuto = auto;
   hardware.prompted = false;
+  hardware.recoveredSince = 0;
   hardware.smoothedImu = hardware.lastImu ? { ...hardware.lastImu } : { pitch: 0, roll: 0, yaw: 0 };
   hardware.mode = "agentic ai stabilizing";
   renderHardwareSimStatus();
+  if (!silent) sendSimStatus();
 }
 
 function resetHardwareSimulation() {
   const hardware = state.hardwareSim;
   hardware.aiControl = false;
+  hardware.aiAuto = false;
   hardware.prompted = false;
   hardware.smoothedImu = null;
   hardware.shakeScore = 0;
   hardware.lastShakeAt = 0;
+  hardware.envelopeSince = 0;
+  hardware.recoveredSince = 0;
+  hardware.alert = null;
   hardware.mode = hardware.enabled ? "monitoring gyro turbulence" : "standby";
+  renderGyroAlert();
+  sendSimStatus();
   hardware.ultrasonic.triggered = false;
   hardware.ultrasonic.prompted = false;
   hardware.ultrasonic.warningActive = false;
@@ -612,6 +907,9 @@ function bindUi() {
          window.dispatchEvent(new Event('resize'));
       }
       renderHardwareSimStatus();
+      renderPairingPanel();
+      renderPairReadout();
+      renderGyroAlert();
     });
   }
   if (closeGyroBtn && gyroModal) {
@@ -622,7 +920,7 @@ function bindUi() {
   hardwareSimToggle?.addEventListener("click", toggleHardwareSimulation);
   ultrasonicSimToggle?.addEventListener("click", toggleUltrasonicSimulation);
   hardwareReset?.addEventListener("click", resetHardwareSimulation);
-  gyroAiTakeover?.addEventListener("click", activateGyroAiControl);
+  gyroAiTakeover?.addEventListener("click", () => activateGyroAiControl());
 
   window.maydayStart = startEmergencySimulation;
 }
@@ -833,9 +1131,13 @@ function initLeaflet() {
     zoomControl: true,
     preferCanvas: true
   }).setView([20.6, 78.9], 4);
-  L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
-    maxZoom: 19,
-    attribution: "&copy; OpenStreetMap contributors &copy; CARTO"
+  // CARTO basemaps now watermark tiles without an API key; Esri's dark gray canvas needs none.
+  L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}", {
+    maxZoom: 16,
+    attribution: "Tiles &copy; Esri &mdash; Esri, HERE, Garmin, &copy; OpenStreetMap contributors"
+  }).addTo(map);
+  L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}", {
+    maxZoom: 16
   }).addTo(map);
   map.on("move zoom resize", () => renderCycloneSimulation(performance.now()));
   map.on("moveend zoomend resize", () => scheduleViewportFlightRefresh());

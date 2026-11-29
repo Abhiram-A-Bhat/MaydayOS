@@ -17,7 +17,8 @@ const OPEN_SKY_TOKEN_URL =
 const OPEN_SKY_STATES_URL = "https://opensky-network.org/api/states/all";
 const ADSB_FI_BASE_URL = "https://opendata.adsb.fi/api/v2/lat";
 const AIRPORTS_CSV_URL = "https://davidmegginson.github.io/ourairports-data/airports.csv";
-const TERRAIN_ALERT_AUDIO = process.env.TERRAIN_ALERT_AUDIO || "C:\\Users\\Vishal\\Desktop\\New folder (3)\\terrain.mp3";
+const TERRAIN_ALERT_AUDIO = process.env.TERRAIN_ALERT_AUDIO || path.join(publicDir, "terrain-alert.mp3");
+const SOS_COOLDOWN_MS = Number(process.env.SOS_COOLDOWN_MS || 20_000);
 const ADSB_FI_REGIONS = [
   [35, 139, 250],
   [22, 78, 450],
@@ -35,6 +36,7 @@ let openSkyBackoffUntil = 0;
 let shipCache = [];
 let aisStarted = false;
 let ultrasonicSerialStarted = false;
+let lastSosSentAt = 0;
 
 const contentTypes = {
   ".html": "text/html; charset=utf-8",
@@ -76,6 +78,8 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/api/config") {
       return sendJson(res, {
         cesiumIonToken: process.env.CESIUM_ION_TOKEN || "",
+        // Optional base URL for the phone-pairing QR code, e.g. a tunnel URL when the dashboard is opened on localhost.
+        publicUrl: process.env.PUBLIC_URL || "",
         googleMapsApiKey: process.env.GOOGLE_MAPS_API_KEY || "",
         weatherProvider: "rainviewer"
       });
@@ -87,6 +91,12 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, await getRainViewerCatalog());
     }
     if (url.pathname === "/api/sos/telegram" && req.method === "POST") {
+      // Public deployments expose this endpoint; throttle it so the bot can't be used to spam the SOS chats.
+      const waitMs = lastSosSentAt + SOS_COOLDOWN_MS - Date.now();
+      if (waitMs > 0) {
+        return sendJson(res, { ok: false, error: `SOS cooldown active, retry in ${Math.ceil(waitMs / 1000)}s` }, 429);
+      }
+      lastSosSentAt = Date.now();
       const payload = await readJsonBody(req);
       const result = await sendTelegramSos(payload);
       return sendJson(res, result, result.ok ? 200 : 400);
@@ -121,15 +131,45 @@ server.listen(PORT, () => {
 
 const io = new Server(server);
 
+const SESSION_ID_PATTERN = /^[a-z0-9]{6,32}$/i;
+
 io.on("connection", (socket) => {
   console.log("Device linked to MaydayOS Network");
 
-  socket.on("phone-imu", (data) => {
-    io.emit("update-imu", data);
+  // A dashboard and the phone that scanned its QR code share a private room,
+  // so on a public deployment one visitor's phone can't drive another's dashboard.
+  socket.on("join-session", async (data) => {
+    const session = String(data?.session || "");
+    const role = data?.role === "dashboard" ? "dashboard" : "remote";
+    if (!SESSION_ID_PATTERN.test(session)) return;
+    if (socket.data.session) socket.leave(sessionRoom(socket.data.session));
+    socket.data.session = session;
+    socket.data.role = role;
+    socket.join(sessionRoom(session));
+    await broadcastPeerStatus(session);
   });
-  
+
+  socket.on("disconnect", () => {
+    if (socket.data.session) broadcastPeerStatus(socket.data.session).catch(() => {});
+  });
+
+  socket.on("phone-imu", (data) => {
+    relayFromRemote(socket, "update-imu", pickNumbers(data, ["pitch", "roll", "yaw"]));
+  });
+
   socket.on("phone-accel", (data) => {
-    io.emit("update-accel", data);
+    relayFromRemote(socket, "update-accel", pickNumbers(data, ["x", "y", "z", "g", "gMax", "gMin"]));
+  });
+
+  // Dashboard -> phone: adverse-condition alerts and AI control state.
+  socket.on("sim-status", (data) => {
+    if (socket.data.role !== "dashboard" || !socket.data.session || !data || typeof data !== "object") return;
+    socket.to(sessionRoom(socket.data.session)).emit("sim-status", {
+      level: ["normal", "warning", "critical"].includes(data.level) ? data.level : "normal",
+      title: String(data.title || "").slice(0, 120),
+      detail: String(data.detail || "").slice(0, 400),
+      aiControl: Boolean(data.aiControl)
+    });
   });
 
   socket.on("ultrasonic", (data) => {
@@ -143,6 +183,36 @@ io.on("connection", (socket) => {
     });
   });
 });
+
+function sessionRoom(session) {
+  return `session:${session}`;
+}
+
+function relayFromRemote(socket, event, payload) {
+  if (socket.data.session) {
+    socket.to(sessionRoom(socket.data.session)).emit(event, payload);
+  } else {
+    // Legacy: an unpaired /remote.html broadcasts to every dashboard.
+    io.emit(event, payload);
+  }
+}
+
+function pickNumbers(data, keys) {
+  const out = {};
+  for (const key of keys) {
+    const value = Number(data?.[key]);
+    if (Number.isFinite(value)) out[key] = value;
+  }
+  return out;
+}
+
+async function broadcastPeerStatus(session) {
+  const sockets = await io.in(sessionRoom(session)).fetchSockets();
+  io.to(sessionRoom(session)).emit("peer-status", {
+    dashboards: sockets.filter((s) => s.data.role === "dashboard").length,
+    remotes: sockets.filter((s) => s.data.role === "remote").length
+  });
+}
 
 async function maybeStartUltrasonicSerial() {
   if (ultrasonicSerialStarted) return;
@@ -419,7 +489,8 @@ function parseFlightBounds(params) {
 
 async function getAdsbFiFlights() {
   const regions = await Promise.allSettled(ADSB_FI_REGIONS.map(async ([lat, lon, dist]) => {
-    const response = await fetch(`${ADSB_FI_BASE_URL}/${lat}/lon/${lon}/dist/${dist}`, {
+    // adsb.fi rejects radii above 250 NM with HTTP 400.
+    const response = await fetch(`${ADSB_FI_BASE_URL}/${lat}/lon/${lon}/dist/${Math.min(dist, 250)}`, {
       headers: { "User-Agent": "MaydayOS hackathon demo" }
     });
     if (!response.ok) throw new Error(`adsb.fi ${response.status}`);
@@ -582,6 +653,8 @@ function maybeStartAisStream() {
   aisStarted = true;
   try {
     const ws = new WebSocket("wss://stream.aisstream.io/v0/stream");
+    // AISStream sends binary frames; Node's WebSocket would otherwise deliver them as Blobs.
+    ws.binaryType = "arraybuffer";
     ws.addEventListener("open", () => {
       ws.send(JSON.stringify({
         APIKey: process.env.AISSTREAM_API_KEY,
@@ -591,7 +664,8 @@ function maybeStartAisStream() {
     });
     ws.addEventListener("message", (event) => {
       try {
-        const data = JSON.parse(event.data);
+        const text = typeof event.data === "string" ? event.data : Buffer.from(event.data).toString("utf8");
+        const data = JSON.parse(text);
         const report = data.Message?.PositionReport;
         if (!report) return;
         const ship = {

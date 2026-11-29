@@ -1,0 +1,37 @@
+# Render Blueprint: https://render.com/docs/blueprint-spec
+# Single Node web service (HTTP + Socket.IO WebSockets on the same port).
+services:
+  - type: web
+    name: maydayos
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: AISSTREAM_LIVE
+        value: "true"
+      - key: AISSTREAM_BBOX
+        value: "-15,50,30,95"
+      # Secrets: Render asks for these values when the Blueprint is created.
+      - key: OPENSKY_CLIENT_ID
+        sync: false
+      - key: OPENSKY_CLIENT_SECRET
+        sync: false
+      - key: AISSTREAM_API_KEY
+        sync: false
+      - key: CESIUM_ION_TOKEN
+        sync: false
+      - key: GOOGLE_MAPS_API_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ATC_CHAT_ID
+        sync: false
+      - key: TELEGRAM_NAVY_CHAT_ID
+        sync: false
+      - key: TELEGRAM_STARLINK_CHAT_ID
+        sync: false

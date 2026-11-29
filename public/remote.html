@@ -1,80 +1,306 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-    <title>MaydayOS | MPU Relay</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <style>
-        body { background: #071114; color: #55d6c2; font-family: monospace; text-align: center; padding: 50px; }
-        button { background: #55d6c2; color: #071114; border: none; padding: 20px; font-weight: bold; border-radius: 8px; cursor: pointer;}
-        .data { margin-top: 20px; font-size: 1.2rem; }
-    </style>
+  <meta charset="utf-8">
+  <title>MaydayOS | Phone Controller</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#071114">
+  <style>
+    :root {
+      --bg: #071114;
+      --panel: #0d1d21;
+      --line: rgba(173, 224, 218, 0.18);
+      --text: #edf7f5;
+      --muted: #9db5b3;
+      --aqua: #55d6c2;
+      --amber: #ffca6b;
+      --red: #ff6670;
+      --green: #82df8b;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      color-scheme: dark;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); }
+    body {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: max(12px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom));
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    h1 { margin: 0; font-size: 17px; letter-spacing: 0.02em; }
+    h1 span { color: var(--aqua); }
+    .pill {
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: rgba(157, 181, 179, 0.14);
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .pill.ok { background: rgba(130, 223, 139, 0.16); color: var(--green); }
+    .pill.bad { background: rgba(255, 102, 112, 0.16); color: var(--red); }
+    .model-wrap { position: relative; flex: 1 1 auto; min-height: 220px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+    #model { position: absolute; inset: 0; }
+    .ai-badge {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      padding: 5px 9px;
+      border-radius: 6px;
+      background: var(--aqua);
+      color: var(--bg);
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .status {
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    .status strong { display: block; margin-bottom: 2px; font-size: 14px; }
+    .status.warning { border-color: rgba(255, 202, 107, 0.55); color: var(--amber); }
+    .status.critical { border-color: rgba(255, 102, 112, 0.65); color: var(--red); }
+    .status.normal strong { color: var(--green); }
+    .readout { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; text-align: center; }
+    .readout div { padding: 8px 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+    .readout span { display: block; color: var(--muted); font-size: 11px; }
+    .readout b { font-size: 17px; font-variant-numeric: tabular-nums; }
+    button {
+      min-height: 52px;
+      border: 0;
+      border-radius: 10px;
+      background: var(--aqua);
+      color: var(--bg);
+      font: inherit;
+      font-size: 16px;
+      font-weight: 700;
+    }
+    button.secondary { background: transparent; border: 1px solid var(--aqua); color: var(--aqua); }
+    .hint { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.45; text-align: center; }
+    .hint.warn { color: var(--amber); }
+  </style>
 </head>
 <body>
-    <h1>REMOTE MPU</h1>
-    <button id="start">INITIALIZE SENSORS</button>
-    <div class="data" id="display">Status: Standby</div>
-    <div id="model3d-container" style="width: 100%; height: 70vh; margin-top: 20px;"></div>
+  <header>
+    <h1>Mayday<span>OS</span> controller</h1>
+    <div id="link" class="pill">Connecting</div>
+  </header>
 
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
-    <script src="/socket.io/socket.io.js"></script>
-    <script src="/airplane3d.js"></script>
-    <script>
-        const socket = io();
-        const btn = document.getElementById('start');
-        
-        // Initialize 3D model
-        const airplane = window.init3DAircraft(document.getElementById('model3d-container'));
+  <div class="model-wrap">
+    <div id="model"></div>
+    <div id="aiBadge" class="ai-badge" hidden>AI HAS CONTROL</div>
+  </div>
 
-        btn.onclick = async () => {
-            // Permission for iOS 13+
-            if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
-                try {
-                    const permission = await DeviceOrientationEvent.requestPermission();
-                    if (permission !== 'granted') return alert("Permission Denied");
-                } catch(e) {
-                    return alert("Permission Denied or Error");
-                }
-            }
+  <div id="status" class="status">
+    <strong>Ready</strong>
+    <span>Hold the phone the way you want level flight to feel, top edge forward, then tap Start sensors.</span>
+  </div>
 
-            btn.style.display = 'none';
+  <div class="readout">
+    <div><span>Pitch</span><b id="pitch">--</b></div>
+    <div><span>Roll</span><b id="roll">--</b></div>
+    <div><span>Yaw</span><b id="yaw">--</b></div>
+    <div><span>G-load</span><b id="g">--</b></div>
+  </div>
 
-            let initialYaw = null;
-            let initFrames = 0;
+  <button id="start" type="button">Start sensors</button>
+  <p id="hint" class="hint">Bank past 45°, pitch past 25° up or 20° down, shake the phone, or give it a sharp jolt to trigger an emergency.</p>
 
-            // 1. Capture Tilt (Gyroscope)
-            window.addEventListener('deviceorientation', (e) => {
-                if (initialYaw === null && e.alpha !== null) {
-                    initFrames++;
-                    if (initFrames > 15) { // Wait for sensor to stabilize
-                        initialYaw = e.alpha;
-                    }
-                }
-                
-                let relativeYaw = (e.alpha !== null && initialYaw !== null) ? (e.alpha - initialYaw) : 0;
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="/airplane3d.js"></script>
+  <script>
+    const SEND_INTERVAL_MS = 50;
+    const session = new URLSearchParams(location.search).get("session") || "";
+    const paired = /^[a-z0-9]{6,32}$/i.test(session);
+    const els = Object.fromEntries(["link", "status", "pitch", "roll", "yaw", "g", "start", "hint", "aiBadge"].map((id) => [id, document.getElementById(id)]));
+    const airplane = window.init3DAircraft ? window.init3DAircraft(document.getElementById("model")) : null;
+    const socket = io();
 
-                const imu = {
-                    pitch: Math.round(e.beta || 0), // X-axis
-                    roll: Math.round(e.gamma || 0), // Y-axis
-                    yaw: Math.round(relativeYaw)    // Z-axis
-                };
-                socket.emit('phone-imu', imu);
-                document.getElementById('display').innerHTML = `P: ${imu.pitch}&deg; | R: ${imu.roll}&deg; | Y: ${imu.yaw}&deg;`;
-                if(airplane) airplane.updateAttitude(imu.pitch, imu.roll, imu.yaw);
-            });
+    let dashboards = 0;
+    let sensorsOn = false;
+    let baseline = null;
+    let latestRaw = null;
+    let attitude = { pitch: 0, roll: 0, yaw: 0 };
+    let freshAttitude = false;
+    let accelWindow = null;
+    let lastG = null;
+    let aiControl = false;
+    let display = { pitch: 0, roll: 0, yaw: 0 };
+    let lastAlertKey = "";
 
-            // 2. Capture Acceleration
-            window.addEventListener('devicemotion', (e) => {
-                const accel = e.accelerationIncludingGravity;
-                if(accel) {
-                    socket.emit('phone-accel', {
-                        x: accel.x ? accel.x.toFixed(2) : 0,
-                        y: accel.y ? accel.y.toFixed(2) : 0,
-                        z: accel.z ? accel.z.toFixed(2) : 0
-                    });
-                }
-            });
-        };
-    </script>
+    socket.on("connect", () => {
+      if (paired) socket.emit("join-session", { session, role: "remote" });
+      renderLink();
+    });
+    socket.on("disconnect", renderLink);
+    socket.on("peer-status", (status) => {
+      dashboards = Number(status?.dashboards) || 0;
+      renderLink();
+    });
+    socket.on("sim-status", (status) => {
+      aiControl = Boolean(status.aiControl);
+      els.aiBadge.hidden = !aiControl;
+      setStatus(status.level, status.title, status.detail);
+      const key = `${status.level}:${status.title}`;
+      if (status.level !== "normal" && key !== lastAlertKey && navigator.vibrate) {
+        navigator.vibrate(status.level === "critical" ? [400, 100, 400, 100, 400] : [200, 100, 200]);
+      }
+      lastAlertKey = key;
+    });
+
+    if (!paired) {
+      els.hint.textContent = "Not paired. Scan the QR code in the dashboard's Open Gyro window so this phone drives your dashboard only.";
+      els.hint.classList.add("warn");
+    } else if (!window.isSecureContext) {
+      els.hint.textContent = "This page isn't on HTTPS, so the phone may refuse to share motion sensors. Use the deployed HTTPS link.";
+      els.hint.classList.add("warn");
+    }
+
+    els.start.addEventListener("click", async () => {
+      if (sensorsOn) {
+        recalibrate();
+        return;
+      }
+      const granted = await requestSensorPermission();
+      if (!granted) {
+        setStatus("warning", "Motion access denied", "Allow motion and orientation access for this site, then tap Start sensors again.");
+        return;
+      }
+      sensorsOn = true;
+      window.addEventListener("deviceorientation", onOrientation);
+      window.addEventListener("devicemotion", onMotion);
+      setInterval(sendLatest, SEND_INTERVAL_MS);
+      els.start.textContent = "Recalibrate level";
+      els.start.classList.add("secondary");
+      setStatus("normal", "Sensors live", "Tilt or shake the phone. The dashboard reacts in real time.");
+      setTimeout(() => {
+        if (!latestRaw) {
+          setStatus("warning", "No motion data", "This device isn't reporting orientation. Open the link on a phone over HTTPS.");
+        }
+      }, 2500);
+    });
+
+    async function requestSensorPermission() {
+      // iOS 13+ needs an explicit permission prompt from a user gesture.
+      try {
+        if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function") {
+          if (await DeviceOrientationEvent.requestPermission() !== "granted") return false;
+        }
+        if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
+          await DeviceMotionEvent.requestPermission();
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function onOrientation(event) {
+      if (event.beta === null || event.gamma === null) return;
+      latestRaw = { alpha: event.alpha || 0, beta: event.beta, gamma: event.gamma };
+      if (!baseline) baseline = { ...latestRaw };
+      attitude = {
+        pitch: Math.round(wrap180(latestRaw.beta - baseline.beta)),
+        roll: Math.round(wrap180(latestRaw.gamma - baseline.gamma)),
+        yaw: Math.round(wrap180(latestRaw.alpha - baseline.alpha))
+      };
+      freshAttitude = true;
+    }
+
+    function onMotion(event) {
+      const a = event.accelerationIncludingGravity;
+      if (!a || a.x === null) return;
+      const g = Math.hypot(a.x || 0, a.y || 0, a.z || 0) / 9.81;
+      if (!accelWindow) accelWindow = { g, gMax: g, gMin: g };
+      accelWindow.g = g;
+      accelWindow.gMax = Math.max(accelWindow.gMax, g);
+      accelWindow.gMin = Math.min(accelWindow.gMin, g);
+    }
+
+    function sendLatest() {
+      if (freshAttitude) {
+        socket.emit("phone-imu", attitude);
+        freshAttitude = false;
+      }
+      if (accelWindow) {
+        socket.emit("phone-accel", {
+          g: round2(accelWindow.g),
+          gMax: round2(accelWindow.gMax),
+          gMin: round2(accelWindow.gMin)
+        });
+        lastG = accelWindow.g;
+        accelWindow = null;
+      }
+    }
+
+    function recalibrate() {
+      if (latestRaw) baseline = { ...latestRaw };
+      setStatus("normal", "Level recalibrated", "Current phone position is now wings level.");
+    }
+
+    function renderFrame() {
+      // Mirror the dashboard: while the AI has control, the aircraft eases back to level.
+      const target = aiControl
+        ? { pitch: attitude.pitch * 0.08, roll: attitude.roll * 0.08, yaw: attitude.yaw * 0.12 }
+        : attitude;
+      const k = aiControl ? 0.08 : 0.5;
+      display = {
+        pitch: display.pitch + (target.pitch - display.pitch) * k,
+        roll: display.roll + (target.roll - display.roll) * k,
+        yaw: display.yaw + (target.yaw - display.yaw) * k
+      };
+      if (airplane) airplane.updateAttitude(display.pitch, display.roll, display.yaw);
+      if (sensorsOn && latestRaw) {
+        els.pitch.textContent = `${attitude.pitch}°`;
+        els.roll.textContent = `${attitude.roll}°`;
+        els.yaw.textContent = `${attitude.yaw}°`;
+      }
+      if (lastG !== null) els.g.textContent = lastG.toFixed(2);
+      requestAnimationFrame(renderFrame);
+    }
+    requestAnimationFrame(renderFrame);
+
+    function renderLink() {
+      const pill = els.link;
+      pill.classList.remove("ok", "bad");
+      if (!socket.connected) {
+        pill.textContent = "Offline";
+        pill.classList.add("bad");
+      } else if (!paired) {
+        pill.textContent = "Unpaired";
+      } else if (dashboards > 0) {
+        pill.textContent = "Linked to dashboard";
+        pill.classList.add("ok");
+      } else {
+        pill.textContent = "Dashboard closed";
+        pill.classList.add("bad");
+      }
+    }
+
+    function setStatus(level, title, detail) {
+      els.status.className = `status ${level || ""}`;
+      const strong = document.createElement("strong");
+      strong.textContent = title || "";
+      const span = document.createElement("span");
+      span.textContent = detail || "";
+      els.status.replaceChildren(strong, span);
+    }
+
+    function wrap180(angle) {
+      return ((((angle + 180) % 360) + 360) % 360) - 180;
+    }
+
+    function round2(value) {
+      return Math.round(value * 100) / 100;
+    }
+  </script>
 </body>
 </html>
