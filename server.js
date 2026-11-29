@@ -19,6 +19,7 @@ const ADSB_FI_BASE_URL = "https://opendata.adsb.fi/api/v2/lat";
 const AIRPORTS_CSV_URL = "https://davidmegginson.github.io/ourairports-data/airports.csv";
 const TERRAIN_ALERT_AUDIO = process.env.TERRAIN_ALERT_AUDIO || path.join(publicDir, "terrain-alert.mp3");
 const SOS_COOLDOWN_MS = Number(process.env.SOS_COOLDOWN_MS || 20_000);
+const FLIGHT_FETCH_TIMEOUT_MS = 10_000;
 const ADSB_FI_REGIONS = [
   [35, 139, 250],
   [22, 78, 450],
@@ -430,7 +431,8 @@ async function getFlights(url) {
     const token = await getOpenSkyToken();
     const qs = new URLSearchParams(bounds);
     const response = await fetch(`${OPEN_SKY_STATES_URL}?${qs}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {}
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal: AbortSignal.timeout(FLIGHT_FETCH_TIMEOUT_MS)
     });
     if (!response.ok) throw new Error(`OpenSky ${response.status}`);
     const data = await response.json();
@@ -445,24 +447,26 @@ async function getFlights(url) {
     return { source: "opensky", time: data.time || Math.floor(Date.now() / 1000), aircraft: boundedAircraft };
   } catch (error) {
     if (String(error.message).includes("429")) openSkyBackoffUntil = Date.now() + 5 * 60 * 1000;
+    let fallbackError = "";
     try {
       const aircraft = filterAircraftByBounds(await getAdsbFiFlights(), bounds);
       if (aircraft.length) {
         aircraftCache = { time: Date.now(), aircraft };
         return {
           source: "adsb.fi-live",
-          warning: `OpenSky unavailable: ${error.message}`,
+          warning: `OpenSky unavailable: ${describeFetchError(error)}`,
           time: Math.floor(Date.now() / 1000),
           aircraft
         };
       }
-    } catch {
-      // Fall through to cache or simulation.
+    } catch (adsbError) {
+      // Fall through to cache or simulation, but keep the reason visible.
+      fallbackError = `; ${describeFetchError(adsbError)}`;
     }
     const cachedFresh = Date.now() - aircraftCache.time < 10 * 60 * 1000;
     return {
       source: cachedFresh ? "opensky-cache" : "simulated",
-      warning: error.message,
+      warning: `OpenSky: ${describeFetchError(error)}${fallbackError}`,
       time: Math.floor(Date.now() / 1000),
       aircraft: filterAircraftByBounds(cachedFresh ? ensureFrenchPolynesiaAircraft(aircraftCache.aircraft) : simulatedAircraft(), bounds)
     };
@@ -491,11 +495,14 @@ async function getAdsbFiFlights() {
   const regions = await Promise.allSettled(ADSB_FI_REGIONS.map(async ([lat, lon, dist]) => {
     // adsb.fi rejects radii above 250 NM with HTTP 400.
     const response = await fetch(`${ADSB_FI_BASE_URL}/${lat}/lon/${lon}/dist/${Math.min(dist, 250)}`, {
-      headers: { "User-Agent": "MaydayOS hackathon demo" }
+      headers: { "User-Agent": "MaydayOS hackathon demo" },
+      signal: AbortSignal.timeout(FLIGHT_FETCH_TIMEOUT_MS)
     });
-    if (!response.ok) throw new Error(`adsb.fi ${response.status}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return await response.json();
   }));
+  const failures = regions.filter((result) => result.status === "rejected").map((result) => describeFetchError(result.reason));
+  if (failures.length === regions.length) throw new Error(`adsb.fi: ${[...new Set(failures)].join(", ")}`);
   const seen = new Set();
   const aircraft = [];
   for (const result of regions) {
@@ -509,6 +516,12 @@ async function getAdsbFiFlights() {
     }
   }
   return ensureFrenchPolynesiaAircraft(aircraft);
+}
+
+function describeFetchError(error) {
+  // Node's fetch reports network failures as "fetch failed"; the real reason is in error.cause.
+  const cause = error?.cause?.code || error?.cause?.message;
+  return cause ? `${error.message} (${cause})` : String(error?.message || error);
 }
 
 async function getOpenSkyToken() {
